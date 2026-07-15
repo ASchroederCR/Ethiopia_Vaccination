@@ -1,0 +1,715 @@
+---
+title: "Ethiopia measles vaccination (MCV1) coverage: EDHS 2024–25 analysis"
+toc: true
+number-sections: true
+---
+
+::: {.callout-note}
+This report was generated using AI under general human direction. At the time of generation, the contents have not been comprehensively reviewed by a human analyst.
+
+<!--
+To indicate human review: Delete the line above about contents not being reviewed, and replace this comment with:
+The contents have been reviewed and validated by [Your Name], [Your Role] on [Date].
+-->
+:::
+
+## Introduction
+
+This report examines coverage of the first dose of measles-containing vaccine (MCV1) among children age 12–23 months in Ethiopia, using the 2024–25 Ethiopia Demographic and Health Survey (EDHS). The EDHS used a two-stage stratified cluster design with 797 completed clusters (eight Amhara clusters were dropped for security reasons), and GPS coordinates for each cluster (privacy-displaced: up to 2 km for urban clusters, up to 5 km for most rural clusters, and up to 10 km for 1% of rural clusters).
+
+The analysis proceeds in stages: (1) direct survey-weighted national and regional estimates, validated against the official Key Indicators Report; (2) cluster-level mapping of raw coverage; (3) a Bayesian spatial (SPDE/BYM2-style) model to smooth noisy cluster-level estimates and test whether spatial clustering exists beyond region and urban/rural effects; (4) a prior sensitivity check on that spatial model; (5) aggregation of the smoothed surface to population-weighted admin-2 (zone) estimates; and (6) a survey-weighted logistic regression identifying factors associated with vaccination status.
+
+Throughout, GPS points are treated as displaced, not exact locations, per DHS guidance, and causal language is avoided given the cross-sectional design.
+
+```{r}
+#| label: load-packages
+library(tidyverse)
+library(sf)
+library(survey)
+library(broom)
+library(INLA)
+library(leaflet)
+library(rnaturalearth)
+library(geodata)
+library(terra)
+library(patchwork)
+library(scales)
+```
+
+## Data loading
+
+The Children's Recode (KR) file was supplied as a raw fixed-width `.DAT` file with a Stata dictionary (`.DCT`) rather than a ready-to-use `.dta` file, so the dictionary is parsed programmatically to build the fixed-width read specification. The GPS cluster file is a standard DHS shapefile.
+
+```{r}
+#| label: load-data
+
+base_dir <- "MeasureDHS-20260715T125833Z-1-001/MeasureDHS/ET_2024_25"
+extract_dir <- file.path(base_dir, "extracted")
+
+if (!dir.exists(file.path(extract_dir, "KR"))) {
+  unzip(file.path(base_dir, "Childrens Recode", "ETKR8AFL.zip"),
+        exdir = file.path(extract_dir, "KR"))
+}
+if (!dir.exists(file.path(extract_dir, "GE"))) {
+  unzip(file.path(base_dir, "GPS_Clusters", "ETGE8AFL.zip"),
+        exdir = file.path(extract_dir, "GE"))
+}
+
+kr_dat_path <- file.path(extract_dir, "KR", "ETKR8AFL.DAT")
+dct_path    <- file.path(extract_dir, "KR", "ETKR8AFL.DCT")
+ge_path     <- file.path(extract_dir, "GE", "ETGE8AFL.shp")
+
+# Parse the Stata dictionary to get variable names and fixed-column widths
+dct_lines <- readLines(dct_path)
+var_lines <- grep("^\\s*(str\\d+|byte|int|long|float|double)\\s+\\S+\\s+%", dct_lines, value = TRUE)
+var_info  <- str_match(var_lines, "^\\s*(\\S+)\\s+(\\S+)\\s+%(\\d+)")
+
+var_df <- tibble(
+  type  = var_info[, 2],
+  name  = var_info[, 3],
+  width = as.integer(var_info[, 4])
+) |>
+  mutate(end = cumsum(width), start = end - width + 1)
+
+# Only the variables needed for this analysis
+needed_vars <- c(
+  "caseid", "v001", "v002", "v005", "v008", "v009", "v010", "v011",
+  "v021", "v022", "v023", "v024", "v025",
+  "v106", "v107", "v190",
+  "b3", "b4", "b5", "b19", "bord",
+  "h9", "h9a", "m14", "m15"
+)
+
+sub <- var_df |> filter(name %in% needed_vars) |> arrange(start)
+
+kr <- read_fwf(
+  kr_dat_path,
+  fwf_positions(start = sub$start, end = sub$end, col_names = sub$name),
+  col_types = cols(caseid = col_character(), .default = col_double())
+)
+
+gps <- st_read(ge_path, quiet = TRUE)
+
+gps_df <- gps |>
+  st_drop_geometry() |>
+  transmute(v001 = DHSCLUST, lat = LATNUM, lon = LONGNUM, gps_urban = URBAN_RURA)
+```
+
+```{r}
+#| label: build-analysis-vars
+
+region_labs <- c(
+  "1" = "Tigray", "2" = "Afar", "3" = "Amhara", "4" = "Oromia", "5" = "Somali",
+  "6" = "Benishangul-Gumuz", "7" = "Central Ethiopia", "8" = "Sidama",
+  "9" = "South West Ethiopia", "10" = "South Ethiopia", "12" = "Gambella",
+  "13" = "Harari", "14" = "Addis Ababa", "15" = "Dire Dawa"
+)
+
+dat <- kr |>
+  mutate(
+    wt = v005 / 1e6,
+    age_months = b19,
+    alive = b5 == 1,
+    mcv1 = case_when(
+      h9 %in% c(1, 2, 3) ~ 1,
+      h9 == 0 ~ 0,
+      TRUE ~ NA_real_
+    ),
+    sex = factor(b4, levels = c(1, 2), labels = c("male", "female")),
+    residence = factor(v025, levels = c(1, 2), labels = c("Urban", "Rural")),
+    region = factor(as.character(v024), levels = names(region_labs), labels = region_labs),
+    mother_edu = factor(v106, levels = 0:3, labels = c("No education", "Primary", "Secondary", "Higher")),
+    wealth = factor(v190, levels = 1:5, labels = c("Poorest", "Poorer", "Middle", "Richer", "Richest")),
+    birth_order = as.numeric(bord),
+    anc4plus = case_when(
+      m14 == 98 ~ NA_real_,
+      m14 >= 4  ~ 1,
+      m14 < 4   ~ 0,
+      TRUE ~ NA_real_
+    ),
+    facility_delivery = case_when(
+      m15 %in% c(10, 11, 12) ~ 0,
+      m15 %in% c(20, 21, 22, 23, 26, 30, 31, 32, 36, 40, 41, 46) ~ 1,
+      TRUE ~ NA_real_
+    )
+  ) |>
+  left_join(gps_df, by = "v001")
+
+mcv1_dat <- dat |>
+  filter(alive, age_months >= 12, age_months <= 23, !is.na(mcv1))
+```
+
+The analysis sample includes `{r} nrow(mcv1_dat)` surviving children age 12–23 months with valid MCV1 status.
+
+## National and regional coverage
+
+Direct estimates use the DHS survey design (`v021` as PSU, `v022` as strata, `v005/1e6` as sampling weight), following standard DHS analysis guidance. Simple unweighted proportions are not used as headline estimates.
+
+```{r}
+#| label: survey-design
+
+des_mcv1 <- svydesign(
+  ids = ~v021,
+  strata = ~v022,
+  weights = ~wt,
+  data = mcv1_dat,
+  nest = TRUE
+)
+
+national <- svymean(~mcv1, des_mcv1, na.rm = TRUE)
+national_ci <- confint(national)
+```
+
+The survey-weighted national MCV1 estimate is `{r} scales::percent(as.numeric(national), accuracy = 0.1)` (95% CI: `{r} scales::percent(national_ci[1], accuracy = 0.1)`–`{r} scales::percent(national_ci[2], accuracy = 0.1)`), consistent with the 51% reported in the official EDHS 2024–25 Key Indicators Report.
+
+```{r}
+#| label: regional-estimates
+
+region_est <- svyby(
+  ~mcv1, ~region, des_mcv1, svymean,
+  vartype = c("se", "ci"), na.rm = TRUE
+)
+
+region_est |> arrange(mcv1)
+```
+
+```{r}
+#| label: fig-regional-coverage
+#| fig-cap: "MCV1 coverage by region, with 95% confidence intervals. Dashed line marks the national estimate."
+
+ggplot(region_est, aes(x = mcv1, y = reorder(region, mcv1))) +
+  geom_pointrange(aes(xmin = ci_l, xmax = ci_u)) +
+  geom_vline(xintercept = as.numeric(national), linetype = "dashed", color = "grey40") +
+  scale_x_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(
+    x = "MCV1 coverage (survey-weighted, 95% CI)",
+    y = NULL,
+    title = "Measles vaccination (MCV1) coverage by region"
+  ) +
+  theme_minimal()
+```
+
+Coverage ranges from roughly 17% in Somali to over 90% in Addis Ababa — a substantial regional spread, with wide, overlapping intervals for several mid-range regions given smaller per-region sample sizes.
+
+## Cluster-level spatial patterns
+
+To examine spatial clustering, MCV1 status is aggregated to the DHS cluster level and joined to (displaced) GPS coordinates.
+
+```{r}
+#| label: cluster-aggregation
+
+map_dat <- mcv1_dat |>
+  group_by(v001) |>
+  summarise(
+    n_children = n(),
+    n_vacc = sum(mcv1 == 1),
+    pct_vacc = mean(mcv1),
+    region = first(region),
+    residence = first(residence),
+    .groups = "drop"
+  ) |>
+  inner_join(gps_df, by = "v001") |>
+  filter(!(lat == 0 & lon == 0))
+```
+
+Cluster-level MCV1 estimates are based on relatively few children per cluster (median `{r} median(map_dat$n_children)`, range `{r} min(map_dat$n_children)`–`{r} max(map_dat$n_children)`), so raw cluster proportions are noisy — a motivation for the spatial smoothing model below.
+
+```{r}
+#| label: fig-static-cluster-map
+#| fig-cap: "Raw cluster-level MCV1 coverage. Point size reflects the number of sampled children."
+
+eth <- ne_countries(scale = "medium", country = "Ethiopia", returnclass = "sf")
+map_sf <- st_as_sf(map_dat, coords = c("lon", "lat"), crs = 4326)
+
+ggplot() +
+  geom_sf(data = eth, fill = "grey97", color = "grey60") +
+  geom_sf(data = map_sf, aes(color = pct_vacc, size = n_children), alpha = 0.8) +
+  scale_color_viridis_c(labels = scales::percent, option = "D", name = "MCV1\ncoverage") +
+  scale_size_continuous(range = c(1, 4), name = "Children\nsampled\n(12-23mo)") +
+  labs(
+    title = "MCV1 coverage by DHS cluster",
+    subtitle = "Cluster-level proportion vaccinated (GPS-displaced locations)",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal() +
+  theme(panel.grid = element_blank())
+```
+
+```{r}
+#| label: interactive-cluster-map
+
+pal <- colorNumeric(palette = "viridis", domain = c(0, 1))
+
+leaflet(map_dat) |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  addCircleMarkers(
+    lng = ~lon, lat = ~lat,
+    radius = ~pmax(4, n_children * 1.8),
+    color = ~pal(pct_vacc),
+    fillOpacity = 0.8, stroke = TRUE, weight = 1, opacity = 0.9,
+    popup = ~paste0(
+      "<b>Region:</b> ", region, "<br>",
+      "<b>Residence:</b> ", residence, "<br>",
+      "<b>Cluster:</b> ", v001, "<br>",
+      "<b>Children 12-23mo sampled:</b> ", n_children, "<br>",
+      "<b>MCV1 vaccinated:</b> ", n_vacc, " (", scales::percent(pct_vacc, accuracy = 1), ")"
+    )
+  ) |>
+  addLegend(
+    position = "bottomright", pal = pal, values = c(0, 1),
+    title = "MCV1 coverage", labFormat = labelFormat(suffix = "%", transform = function(x) x * 100)
+  )
+```
+
+## Bayesian spatial smoothing (SPDE/BYM2-style)
+
+A cluster-level binomial model with a Matérn spatial random field (fit via the SPDE approach in R-INLA) is compared to a non-spatial model with the same region and urban/rural fixed effects, to test whether spatial clustering exists beyond administrative and residence effects.
+
+```{r}
+#| label: fit-spatial-model
+
+pts <- st_as_sf(map_dat, coords = c("lon", "lat"), crs = 4326)
+eth_crs <- "+proj=aea +lat_1=5 +lat_2=15 +lat_0=0 +lon_0=39 +datum=WGS84 +units=km +no_defs"
+pts_km <- st_transform(pts, crs = eth_crs)
+coords <- st_coordinates(pts_km)
+
+mesh <- inla.mesh.2d(loc = coords, max.edge = c(50, 200), cutoff = 10)
+
+spde <- inla.spde2.pcmatern(
+  mesh = mesh,
+  prior.range = c(100, 0.5),  # P(range < 100km) = 0.5
+  prior.sigma = c(1, 0.01)    # P(sigma > 1) = 0.01
+)
+
+A <- inla.spde.make.A(mesh, loc = coords)
+s_index <- inla.spde.make.index("spatial", spde$n.spde)
+
+map_dat2 <- map_dat |>
+  mutate(
+    region = droplevels(region),
+    residence = droplevels(residence),
+    urban = if_else(residence == "Urban", 1, 0),
+    y = n_vacc,
+    Ntrials_col = n_children
+  )
+
+stack <- inla.stack(
+  data = list(y = map_dat2$n_vacc, Ntrials = map_dat2$n_children),
+  A = list(A, 1),
+  effects = list(
+    s_index,
+    data.frame(urban = map_dat2$urban, region = map_dat2$region)
+  ),
+  tag = "est"
+)
+
+formula_spatial <- y ~ 0 + region + urban + f(spatial, model = spde)
+
+fit_spatial <- inla(
+  formula_spatial,
+  family = "binomial",
+  Ntrials = Ntrials,
+  data = inla.stack.data(stack),
+  control.predictor = list(A = inla.stack.A(stack), compute = TRUE, link = 1),
+  control.compute = list(dic = TRUE, waic = TRUE, cpo = TRUE, config = TRUE)
+)
+
+formula_nonspatial <- y ~ 0 + region + urban
+
+fit_nonspatial <- inla(
+  formula_nonspatial,
+  family = "binomial",
+  Ntrials = Ntrials_col,
+  data = map_dat2,
+  control.compute = list(dic = TRUE, waic = TRUE, cpo = TRUE)
+)
+
+model_comparison <- tibble(
+  model = c("Non-spatial (region + urban/rural)", "Spatial (region + urban/rural + SPDE)"),
+  DIC = c(fit_nonspatial$dic$dic, fit_spatial$dic$dic),
+  WAIC = c(fit_nonspatial$waic$waic, fit_spatial$waic$waic)
+)
+
+model_comparison
+```
+
+```{r}
+#| label: spatial-hyperpar
+
+round(summary(fit_spatial)$hyperpar, 3)
+```
+
+The spatial model fits substantially better than the non-spatial model (ΔDIC ≈ `{r} round(model_comparison$DIC[1] - model_comparison$DIC[2])`, ΔWAIC ≈ `{r} round(model_comparison$WAIC[1] - model_comparison$WAIC[2])`), indicating meaningful residual spatial correlation not explained by region or urban/rural residence. The estimated spatial correlation range is roughly 100 km, meaning nearby clusters (within that distance) tend to have correlated coverage after adjusting for region and residence.
+
+```{r}
+#| label: fig-smoothed-map
+#| fig-cap: "Posterior mean MCV1 coverage after spatial smoothing (region + urban/rural + Matérn spatial field)."
+
+idx_est <- inla.stack.index(stack, tag = "est")$data
+map_dat2$p_raw <- map_dat2$pct_vacc
+map_dat2$p_smooth <- fit_spatial$summary.fitted.values$mean[idx_est]
+map_dat2$p_smooth_lo <- fit_spatial$summary.fitted.values$`0.025quant`[idx_est]
+map_dat2$p_smooth_hi <- fit_spatial$summary.fitted.values$`0.975quant`[idx_est]
+
+smooth_sf <- st_as_sf(map_dat2, coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+
+ggplot() +
+  geom_sf(data = eth, fill = "grey97", color = "grey60") +
+  geom_sf(data = smooth_sf, aes(color = p_smooth, size = n_children), alpha = 0.85) +
+  scale_color_viridis_c(labels = scales::percent, option = "D", name = "Smoothed\nMCV1\ncoverage") +
+  scale_size_continuous(range = c(1, 4), name = "Children\nsampled\n(12-23mo)") +
+  labs(
+    title = "Spatially smoothed MCV1 coverage (BYM2-style SPDE model)",
+    subtitle = "Posterior mean coverage adjusting for region, urban/rural, and a Matérn spatial field",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal() +
+  theme(panel.grid = element_blank())
+```
+
+```{r}
+#| label: interactive-smoothed-map
+
+pal2 <- colorNumeric(palette = "viridis", domain = c(0, 1))
+
+leaflet(map_dat2) |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  addCircleMarkers(
+    lng = ~lon, lat = ~lat,
+    radius = ~pmax(4, n_children * 1.8),
+    color = ~pal2(p_smooth),
+    fillOpacity = 0.85, stroke = TRUE, weight = 1, opacity = 0.9,
+    popup = ~paste0(
+      "<b>Region:</b> ", region, "<br>",
+      "<b>Residence:</b> ", residence, "<br>",
+      "<b>Cluster:</b> ", v001, "<br>",
+      "<b>Children 12-23mo sampled:</b> ", n_children, "<br>",
+      "<b>Raw MCV1 coverage:</b> ", scales::percent(p_raw, accuracy = 1), "<br>",
+      "<b>Smoothed MCV1 coverage:</b> ", scales::percent(p_smooth, accuracy = 1),
+      " (95% CI ", scales::percent(p_smooth_lo, accuracy = 1), "\u2013",
+      scales::percent(p_smooth_hi, accuracy = 1), ")"
+    )
+  ) |>
+  addLegend(
+    position = "bottomright", pal = pal2, values = c(0, 1),
+    title = "Smoothed MCV1", labFormat = labelFormat(suffix = "%", transform = function(x) x * 100)
+  )
+```
+
+## Prior sensitivity check
+
+To check whether the spatial results depend heavily on the chosen SPDE priors, the model is refit under five prior specifications for the Matérn range and standard deviation.
+
+```{r}
+#| label: prior-sensitivity
+
+prior_scenarios <- list(
+  baseline    = list(range = c(100, 0.5),  sigma = c(1, 0.01)),
+  short_range = list(range = c(50,  0.5),  sigma = c(1, 0.01)),
+  long_range  = list(range = c(250, 0.5),  sigma = c(1, 0.01)),
+  vague       = list(range = c(100, 0.01), sigma = c(3, 0.01)),
+  tight_sigma = list(range = c(100, 0.5),  sigma = c(0.5, 0.5))
+)
+
+fit_one <- function(pr) {
+  spde_i <- inla.spde2.pcmatern(mesh = mesh, prior.range = pr$range, prior.sigma = pr$sigma)
+  stack_i <- inla.stack(
+    data = list(y = map_dat2$n_vacc, Ntrials = map_dat2$n_children),
+    A = list(A, 1),
+    effects = list(s_index, data.frame(urban = map_dat2$urban, region = map_dat2$region)),
+    tag = "est"
+  )
+  f <- y ~ 0 + region + urban + f(spatial, model = spde_i)
+  inla(
+    f, family = "binomial", Ntrials = Ntrials,
+    data = inla.stack.data(stack_i),
+    control.predictor = list(A = inla.stack.A(stack_i), compute = TRUE, link = 1),
+    control.compute = list(dic = TRUE, waic = TRUE)
+  )
+}
+
+fits_sens <- lapply(prior_scenarios, fit_one)
+
+sens_summary <- purrr::imap_dfr(fits_sens, function(fit, nm) {
+  hp <- summary(fit)$hyperpar
+  fx <- summary(fit)$fixed
+  tibble(
+    scenario = nm,
+    range_mean = hp["Range for spatial", "mean"],
+    range_lo   = hp["Range for spatial", "0.025quant"],
+    range_hi   = hp["Range for spatial", "0.975quant"],
+    sigma_mean = hp["Stdev for spatial", "mean"],
+    sigma_lo   = hp["Stdev for spatial", "0.025quant"],
+    sigma_hi   = hp["Stdev for spatial", "0.975quant"],
+    urban_mean = fx["urban", "mean"],
+    urban_lo   = fx["urban", "0.025quant"],
+    urban_hi   = fx["urban", "0.975quant"],
+    dic = fit$dic$dic,
+    waic = fit$waic$waic
+  )
+})
+
+sens_summary |> mutate(across(where(is.numeric), ~round(.x, 2)))
+```
+
+```{r}
+#| label: fig-prior-sensitivity
+#| fig-cap: "Posterior spatial range and standard deviation across five SPDE prior specifications."
+
+p1 <- ggplot(sens_summary, aes(x = scenario, y = range_mean)) +
+  geom_pointrange(aes(ymin = range_lo, ymax = range_hi)) +
+  labs(title = "Posterior spatial range (km)", x = NULL, y = "Range (km)") +
+  theme_minimal()
+
+p2 <- ggplot(sens_summary, aes(x = scenario, y = sigma_mean)) +
+  geom_pointrange(aes(ymin = sigma_lo, ymax = sigma_hi)) +
+  labs(title = "Posterior spatial field SD", x = NULL, y = "Stdev") +
+  theme_minimal()
+
+p1 / p2
+```
+
+Posterior range and variance estimates, the urban/rural fixed effect, and model fit (DIC/WAIC) are all stable across the five prior specifications — including under a deliberately vague prior — supporting the conclusion that the residual spatial clustering found above is a feature of the data rather than an artifact of prior choice.
+
+## Population-weighted admin-2 (zone) estimates
+
+The fitted spatial field and fixed effects are projected onto a population grid (derived from WorldPop/GPW gridded population density, via the `geodata` package) and aggregated to admin-2 zone boundaries (from GADM), with uncertainty propagated through posterior sampling.
+
+```{r}
+#| label: build-population-grid
+
+# Cache GADM/WorldPop downloads in a persistent local directory (instead of
+# tempdir()) so re-rendering this report doesn't re-download ~190MB each time
+geodata_cache <- "geodata_cache"
+dir.create(geodata_cache, showWarnings = FALSE)
+
+eth2 <- gadm(country = "ETH", level = 2, path = geodata_cache)
+eth2_sf <- st_as_sf(eth2)
+
+pop_r <- population(year = 2020, res = 0.5, path = geodata_cache)
+eth_vect <- vect(eth)
+
+pop_eth <- crop(pop_r, eth_vect)
+pop_eth <- mask(pop_eth, eth_vect)
+
+cell_area <- cellSize(pop_eth, unit = "km")
+pop_count <- pop_eth * cell_area
+names(pop_count) <- "pop_count"
+
+# Aggregate to ~5km resolution for computational feasibility
+pop_agg <- aggregate(pop_count, fact = 6, fun = "sum", na.rm = TRUE)
+pop_df <- as.data.frame(pop_agg, xy = TRUE, na.rm = TRUE)
+names(pop_df) <- c("lon", "lat", "pop")
+pop_df <- pop_df |> filter(pop > 0)
+
+dens_agg <- aggregate(pop_eth, fact = 6, fun = "mean", na.rm = TRUE)
+dens_df <- as.data.frame(dens_agg, xy = TRUE, na.rm = TRUE)
+names(dens_df) <- c("lon", "lat", "dens")
+
+pop_df <- pop_df |>
+  left_join(dens_df, by = c("lon", "lat")) |>
+  mutate(urban = if_else(dens > 1500, 1, 0, missing = 0))
+```
+
+```{r}
+#| label: assign-region-to-grid
+
+# Region assigned via nearest DHS cluster, since GADM's admin-1 boundaries
+# reflect Ethiopia's pre-2023 11-region structure, not the current 14 DHS regions
+grid_pts <- st_as_sf(pop_df, coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+clusters_sf <- st_as_sf(map_dat2, coords = c("lon", "lat"), crs = 4326)
+
+nn <- st_nearest_feature(grid_pts, clusters_sf)
+pop_df$region <- map_dat2$region[nn]
+```
+
+```{r}
+#| label: project-spatial-field
+
+grid_pts_km <- st_transform(grid_pts, crs = eth_crs)
+grid_coords <- st_coordinates(grid_pts_km)
+
+proj <- inla.mesh.projector(mesh, loc = grid_coords)
+A_grid <- proj$proj$A
+
+latent_names <- rownames(fit_spatial$misc$configs$config[[1]]$mean)
+region_names <- levels(map_dat2$region)
+region_terms1 <- paste0("region", region_names, ":1")
+
+set.seed(4187)
+n_draws <- 300
+samples <- inla.posterior.sample(n_draws, fit_spatial)
+
+latent_names <- rownames(samples[[1]]$latent)
+region_idx   <- match(region_terms1, latent_names)
+urban_idx    <- match("urban:1", latent_names)
+spatial_idx  <- grep("^spatial:", latent_names)
+
+spatial_draws <- sapply(samples, function(s) s$latent[spatial_idx, 1])
+region_draws  <- sapply(samples, function(s) s$latent[region_idx, 1])
+urban_draws   <- sapply(samples, function(s) s$latent[urban_idx, 1])
+
+region_lookup <- match(as.character(pop_df$region), region_names)
+
+field_grid        <- as.matrix(A_grid %*% spatial_draws)
+region_grid_draws <- region_draws[region_lookup, ]
+urban_term        <- outer(pop_df$urban, urban_draws)
+
+eta_grid <- field_grid + region_grid_draws + urban_term
+p_grid <- plogis(eta_grid)
+
+pop_df$p_mean <- rowMeans(p_grid)
+```
+
+```{r}
+#| label: aggregate-to-zones
+
+zone_join <- st_join(grid_pts, eth2_sf["NAME_2"], join = st_intersects)
+pop_df$zone <- zone_join$NAME_2
+
+if (any(is.na(pop_df$zone))) {
+  miss <- which(is.na(pop_df$zone))
+  nn_zone <- st_nearest_feature(grid_pts[miss, ], eth2_sf)
+  pop_df$zone[miss] <- eth2_sf$NAME_2[nn_zone]
+}
+
+zone_vec <- pop_df$zone
+pop_vec <- pop_df$pop
+zones_u <- sort(unique(zone_vec))
+
+zone_draws <- matrix(NA_real_, nrow = length(zones_u), ncol = n_draws, dimnames = list(zones_u, NULL))
+
+for (z in zones_u) {
+  idx <- which(zone_vec == z)
+  w <- pop_vec[idx]
+  zone_draws[z, ] <- colSums(p_grid[idx, , drop = FALSE] * w) / sum(w)
+}
+
+zone_summary <- tibble(
+  zone = zones_u,
+  pop = tapply(pop_vec, zone_vec, sum)[zones_u],
+  mcv1_median = apply(zone_draws, 1, median),
+  mcv1_lo = apply(zone_draws, 1, quantile, 0.025),
+  mcv1_hi = apply(zone_draws, 1, quantile, 0.975)
+) |>
+  arrange(mcv1_median)
+```
+
+```{r}
+#| label: fig-zone-map
+#| fig-cap: "Population-weighted MCV1 coverage by admin-2 zone (posterior median)."
+
+zone_sf <- eth2_sf |> left_join(zone_summary, by = c("NAME_2" = "zone"))
+
+ggplot() +
+  geom_sf(data = zone_sf, aes(fill = mcv1_median), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(labels = scales::percent, name = "MCV1\ncoverage\n(posterior\nmedian)") +
+  labs(
+    title = "Population-weighted MCV1 coverage by admin-2 zone",
+    subtitle = "From spatial SPDE model, aggregated using WorldPop population grid",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal() +
+  theme(panel.grid = element_blank())
+```
+
+```{r}
+#| label: tbl-zone-extremes
+
+bind_rows(
+  zone_summary |> slice_min(mcv1_median, n = 8) |> mutate(rank = "Lowest 8"),
+  zone_summary |> slice_max(mcv1_median, n = 8) |> mutate(rank = "Highest 8")
+) |>
+  transmute(
+    rank, zone, pop = round(pop),
+    mcv1_median = scales::percent(mcv1_median, accuracy = 1),
+    ci95 = paste0(scales::percent(mcv1_lo, accuracy = 1), "-", scales::percent(mcv1_hi, accuracy = 1))
+  )
+```
+
+Coverage is lowest in Somali-region zones (Nogob, Korahe, Jarar, Shabelle, Fafan — all under 10%, with wide intervals reflecting sparse local sampling) and highest in Addis Abeba, followed by several Amhara zones.
+
+**Caveats specific to this section:** GADM's admin-2 zones nest within Ethiopia's pre-2023 11-region structure rather than the current 14-region DHS design, so zone/region correspondence on the map is approximate. Population weights reflect total population, not children age 12–23 months specifically. Urban/rural grid classification uses a density threshold on a 5 km grid, which likely understates urban population share.
+
+## Survey-weighted logistic regression
+
+A survey-weighted quasibinomial logistic regression identifies factors associated with MCV1 vaccination status, accounting for the same cluster design as the direct estimates above. A core model includes demographic, socioeconomic, and geographic predictors; an extended model adds antenatal care (ANC) visits and facility delivery, which have some missingness.
+
+```{r}
+#| label: fit-logistic-models
+
+des_mcv1_full <- svydesign(
+  ids = ~v021,
+  strata = ~v022,
+  weights = ~wt,
+  data = mcv1_dat |> filter(!is.na(anc4plus), !is.na(facility_delivery)),
+  nest = TRUE
+)
+
+fit_main <- svyglm(
+  mcv1 ~ sex + age_months + birth_order + mother_edu + wealth + residence + region,
+  design = des_mcv1,
+  family = quasibinomial()
+)
+
+fit_extended <- svyglm(
+  mcv1 ~ sex + age_months + birth_order + mother_edu + wealth + residence + region +
+    anc4plus + facility_delivery,
+  design = des_mcv1_full,
+  family = quasibinomial()
+)
+
+full_tbl <- broom::tidy(fit_extended, exponentiate = TRUE, conf.int = TRUE) |>
+  filter(term != "(Intercept)") |>
+  arrange(p.value) |>
+  mutate(across(c(estimate, conf.low, conf.high, p.value), ~round(.x, 3)))
+
+full_tbl
+```
+
+The extended model uses `{r} nrow(des_mcv1_full$variables)` children with complete data on ANC visits and facility delivery (versus `{r} nrow(mcv1_dat)` in the core model).
+
+```{r}
+#| label: fig-logistic-forest
+#| fig-cap: "Survey-weighted logistic regression: factors associated with MCV1 vaccination (odds ratios, 95% CI). Reference region is Tigray."
+
+plot_dat <- broom::tidy(fit_extended, exponentiate = TRUE, conf.int = TRUE) |>
+  filter(term != "(Intercept)") |>
+  mutate(
+    term = str_replace(term, "^region", "Region: "),
+    term = str_replace(term, "^mother_edu", "Mother's education: "),
+    term = str_replace(term, "^wealth", "Wealth: "),
+    term = str_replace(term, "^residence", "Residence: "),
+    term = str_replace(term, "^sex", "Child sex: "),
+    term = case_when(
+      term == "age_months" ~ "Child age (months)",
+      term == "birth_order" ~ "Birth order",
+      term == "anc4plus" ~ "4+ ANC visits",
+      term == "facility_delivery" ~ "Facility delivery",
+      TRUE ~ term
+    )
+  )
+
+ggplot(plot_dat, aes(x = estimate, y = reorder(term, estimate))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high)) +
+  scale_x_log10() +
+  labs(
+    x = "Odds ratio for MCV1 vaccination (log scale, 95% CI)",
+    y = NULL,
+    title = "Factors associated with MCV1 vaccination"
+  ) +
+  theme_minimal()
+```
+
+Facility delivery, higher maternal education, greater household wealth, and 4+ ANC visits are all associated with higher odds of vaccination. Regional disparities persist even after adjusting for these individual/household factors, with Somali, Benishangul-Gumuz, Gambella, and Oromia showing substantially lower odds relative to Tigray. Sex, birth order, and urban/rural residence are not significant once region, wealth, and education are included — plausibly because region captures much of what residence would otherwise explain.
+
+## Discussion and limitations
+
+- **Cross-sectional design.** ANC visits, facility delivery, and maternal education likely reflect broader health-system contact rather than being independently causal on vaccination; causal language should be avoided.
+- **GPS displacement.** DHS cluster coordinates are randomly displaced (up to 2 km urban, 5 km most rural, 10 km for 1% of rural clusters). Fine-scale spatial claims below this precision are not supported by this data.
+- **Small cluster sizes.** The median cluster has only a few sampled children age 12–23 months, so raw cluster-level proportions are noisy; the spatial and admin-2 aggregation models mitigate this but do not eliminate uncertainty, especially in sparsely sampled regions like Somali and Afar.
+- **Administrative boundary mismatch.** GADM's readily available admin-2 (zone) and admin-1 (region) boundaries reflect Ethiopia's pre-2023 administrative structure (11 regions), not the current 14-region structure used by the 2024–25 EDHS. Region assignment for grid cells in the population-weighted aggregation used nearest-DHS-cluster matching to avoid this mismatch, but zone/region correspondence should be treated as approximate.
+- **Population weighting.** The admin-2 aggregation weights by total population (from WorldPop/GPW), not the population of children age 12–23 months specifically.
+- **Multicollinearity.** Wealth, maternal education, and region are correlated; the non-monotonic wealth gradient in the logistic regression (richer and poorer quintiles not significant, while middle and richest are) may partly reflect this.
+

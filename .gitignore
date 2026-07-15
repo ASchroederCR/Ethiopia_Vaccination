@@ -1,0 +1,18 @@
+# DHS Program survey microdata is redistribution-restricted under the
+# DHS Program data use agreement -- do not commit raw survey data.
+MeasureDHS-20260715T125833Z-1-001/
+MeasureDHS-20260715T125833Z-1-001.zip
+
+# Cached GADM/WorldPop downloads (regeneratable, large)
+geodata_cache/
+
+# RStudio project files
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# Quarto render artifacts
+/.quarto/
+*_files/
+*.html
